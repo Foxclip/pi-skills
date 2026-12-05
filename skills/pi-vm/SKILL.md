@@ -86,6 +86,8 @@ VBoxManage controlvm <name> keyboardputfile <host-file>     # types a file's con
 - Scancode rules: modifiers STAY HELD until released — a bare `38 1D 0E` (Alt+RCtrl+Bksp) test left Alt+RCtrl down and every later keystroke became a Ctrl+Alt binding (windows wandering!). Release with `B8 9D 8E` (`0x1D`=RCtrl, `0x14`=LCtrl). Bare `1c` (Enter) was enough at an isolinux `boot:` prompt; use press+release pairs for text consoles.
 - VT-switch scancodes (Ctrl/Alt+F1..F6) do NOT escape a running X desktop. The reliable recovery path is power cycle + boot from ISO.
 - `keyboardputfile` (exists in 7.1.4, verified in `controlvm --help`): to put a script in a guest console — `keyboardputstring "cat > /tmp/s.sh"` + Enter, then `keyboardputfile E:\path\s.sh`.
+- **Enter is a separate putstring**: `keyboardputstring "cmd"` does NOT append a newline — follow with a second, standalone `keyboardputstring $'\n'` call. Bare scancode `1c` is unreliable in text consoles (worked once at isolinux, silently dropped at a tc console).
+- **VMware has NO working host→guest console-input channel** (Workstation 26.0.1, verified 2026-12-06): SendKeys into the Workstation window failed with and without the user32 focus hack (AttachThreadInput+SetForegroundWindow+BringWindowToTop+click at window center — keystrokes never reach the MKS console; PrintWindow screenshots of it can also come back STALE, identical frames across reboots). `vmrun stop <vmx> soft` hangs (TinyCore guest ignores ACPI). For VMware guests: drive everything from a boot-hook script and read serial/probe-disk/HTTP channels back.
 
 ### File transfer (host ↔ guest)
 
@@ -99,6 +101,8 @@ curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8766/<file>    # expect 
 wget -q http://10.0.2.2:8766/<file> -O /mnt/tce/optional/<name>.tcz && md5sum /mnt/tce/optional/<name>.tcz
 ```
 Notes: port 8765 was also used early on; 8766 is the standing one. `curl` may be missing in the guest — use `wget`. The host sits on a VPN sometimes: external HTTPS to some hosts can be dead (TCP 000) while the relay still works.
+
+**Bulk / full-disk guest→host push** (the reliable way to move a live VBox chain, see section 3 conversion gotcha): a host python socket receiver (`E:\Trash\Empty\_recv.py`: bind 0.0.0.0:8768, accept once, write stream to file) + guest `dd if=/dev/sda bs=1M 2>/dev/null | gzip -1 | nc 10.0.2.2 8768`. ~70 MB compressed in ~60 s over VBox NAT. Host side: `gunzip` then `VBoxManage convertfromraw raw.img out.vmdk --format VMDK`. Works without guest additions and without vmrun guest-ops.
 
 For **VMware** VMs the proven pattern is vmrun guest-ops (script copy in / run / copy out) — see section 3.
 
@@ -151,6 +155,8 @@ General lesson, learned the hard way with Mint2 + AmneziaVPN (tun2socks WFP capt
 - VBox guest log: `E:\VMBox\Disks\<name>\Logs\<name>.log` (and `.7` rotations) — device-level; X/console content is NOT here (screenshot it live instead).
 - VMware log: `E:\VMWare\<name>\vmware.log` (+ `-0`/`-1` rotations) — greppable for `Exception 0xc0000005`, `unrecoverable`, Tools heartbeat.
 - The VDI is a plain file: `mount -o loop <vdibase>.vdi /mnt` works on Windows for its ext4 partitions (see section 2 for the full VDI-edit recipe).
+- **Probe disk** (host-readable guest output when there is no network path and no input channel): attach a small second disk (`VBoxManage createhd --filename probe.vmdk --size 16 --format VMDK`); the guest hook `dd`s its log to `/dev/sdb` at fixed sectors; host reads it with `VBoxManage clonehd probe.vmdk probe.img --format RAW` + `dd skip=<sector> bs=512`. Survives ext4/FAT being unmountable on Windows.
+- **VMware serial0→file works — if the guest writes to it**: .vmx `serial0.present="TRUE"` + `serial0.fileType="file"` + `serial0.fileName=...`; the guest hook must `exec >/dev/ttyS0 2>&1`. An empty serial.log almost always means the GUEST script never wrote to ttyS0, not a broken backend (verified 2026-12-06: 84 KB of boot+hook output once the hook redirected).
 
 ---
 
@@ -275,6 +281,8 @@ cd /e/VMBox/Disks/Mint2 && nohup "/c/Program Files/Oracle/VirtualBox/VBoxManage.
 # 6. Verify: vmrun -T ws list shows it; vmware.log has NO 'unrecoverable'; Tools-heartbeat lines appear.
 ```
 
+**Snapshot-diff-chain gotcha (TinyCore conversion, 2026-12-06):** if the VBox VM has snapshots, its live disk is a CHAIN (base `.vdi` + `Snapshots/<uuid>.vdi` + top diff). Consequences observed: `clonehd` of the BASE yields a STALE image (missing all post-snapshot writes — silently!); `clonehd` of the diff UUID errors out; OVF export can drop/misplace the disk. Reliable propagation: run the change through a boot hook on the live VM, then push the guest's raw disk out via nc+gzip (section 1 file transfer) and `convertfromraw`. Propagation check: `grep -c <marker-string>` on VDI/VMDK files (fixed strings).
+
 **Hand-authored .vmx — the PCIe gotcha (this is what broke first boot):**
 - e1000e/vmxnet3 need a **PCIe slot (slot range >160)**; plain PCI slots are 16–100. Pinning `ethernet0.pciSlotNumber` yourself FAILS: 33 → "No PCIe slot available", 21 → **Workstation 26.0.1 core-dumps** (`Exception 0xc0000005` in `vmware.log`) instead of reporting the error, and leaves stale `*.lck` dirs (rm -rf them; `shutil.rmtree` script if the safety net blocks `rm -rf`).
 - The fix (VMware community Best Answer): **remove any `ethernet0.pciSlotNumber` line AND add the PCIe root-port bridge block** so Workstation auto-assigns a PCIe slot:
@@ -350,9 +358,17 @@ Persistent on-link, metric 10 beats Amnezia's re-added metric-36 route (survives
 - `netsh wfp show state` needs elevation (error 5) — don't plan on WFP inspection from a non-elevated shell.
 - `ExceptSites` also carries the user's public-site bypass list (habr.com, vk.com, aliexpress.ru, flightradar24, …) — don't clobber it.
 
+### TinyCore on VMware (`E:\VMWare\TinyCore\`) — lab status (2026-12-06)
+
+- TinyCore 17.1 converted from VBox via the guest raw-push path (see conversion gotcha above); `TinyCore.vmdk` = 8 GB virtual / ~81 MB sparse; boots headless (`vmrun -T ws start <vmx> nogui`) with e1000e ×2 (VMnet8 + VMnet1), 1 vCPU / 1 GB, no guest additions, **no curl in the image** (wget + busybox nc only — for a literal curl test, embed curl.tcz or use `printf 'GET ... HTTP/1.0\r\n\r\n' | nc -w 6 host port`).
+- No host→guest input channel exists (section 1) — drive the VM with a boot hook (`E:\Trash\Empty\tc_bootlocal.sh`: marker + network results to `/dev/ttyS0`, probe disk sectors 1/9, and HTTP reports to host :8766) and read those channels back.
+- Network fingerprint with Amnezia ON: DHCP fine on both NICs (.130/.128); guest→host ping 0% loss; **ALL guest TCP dead** — wget/nc to host :8080 timeout, `wget http://1.1.1.1` = "Connection reset by peer", ping 1.1.1.1 100% loss. Same WFP split-tunnel family as Mint2 above but killing the guest→host DATA direction (incl. reply packets). The Amnezia client patch (`E:\Trash\Empty\amnezia-patch-plan.md`, phases 1-2) is the planned fix; this VM is the end-to-end verification rig.
+- Probe disk for this VM: `E:\VMWare\TinyCore\probe.vmdk` attached as sata1:0.
+
 ### VMs on this host (index)
 
 | VM | Hypervisor / lab | Purpose | Config (2026-10-22) | Notes |
 |---|---|---|---|---|
-| `TinyCorePure64` | VirtualBox, `E:\VMBox\Disks\` | TinyCore 17.1 GUI | 8 GB / 16 vCPU / vram 128 / NAT / VBoxVGA / 4 GB VDI | Boots to flwm desktop; root pw `root`; input via evdev (libevdev+mtdev tczs) |
+| `TinyCorePure64` | VirtualBox, `E:\VMBox\Disks\` | TinyCore 17.1 GUI | 8 GB / 16 vCPU / vram 128 / NAT / VBoxVGA / 4 GB VDI | Boots to flwm desktop; root pw `root`; input via evdev (libevdev+mtdev tczs); live disk = snapshot-diff chain (section 3 gotcha) |
+| `TinyCore` (VMware) | VMware Workstation 26.0.1, `E:\VMWare\TinyCore\` | TinyCore 17.1 converted 2026-12-06 (raw-push) | 1 vCPU / 1 GB / e1000e ×2 (VMnet8+VMnet1) / 8 GB VMDK | Boot-hook driven (no input channel); serial0→file + probe disk; Amnezia-on ⇒ guest TCP dead — verification rig for amnezia-patch-plan |
 | `Mint2` | VMware Workstation 26.0.1, `E:\VMWare\Mint2\` | LinuxMint 22 Cinnamon (was VBox, converted 2026-10-22) | 16 vCPU / 8 GB / e1000e NAT (VMnet8) / 25 GB VMDK | Guest `192.168.32.128`, user `foxclip`; ops via vmrun (section 3 pattern); no VMware Tools; Amnezia-on fix still open |
