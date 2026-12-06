@@ -4,20 +4,19 @@ param([ValidateSet("on","off","status")][string]$Mode = "status")
 # Requires the AmneziaVPN GUI (AmneziaVPN.exe) to be running.
 # Exit codes: 0 = OK, 1 = state not reached in time, 2 = app window not found.
 
-Add-Type -AssemblyName UIAutomationClient
-Add-Type -AssemblyName UIAutomationTypes
+. (Join-Path $PSScriptRoot "vpn-lib.ps1")
 
-$BtnId = "AmneziaApplication.mainWindow.tabBarStackView.connectButton"
-$root = [System.Windows.Automation.AutomationElement]::RootElement
-$cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $BtnId)
-$btn = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-if (-not $btn) { Write-Output "ERROR: AmneziaVPN window not found (is the app running?)"; exit 2 }
+$win = Find-AmneziaWindow
+if (-not $win) { Write-Output "ERROR: AmneziaVPN window not found (is the app running?)"; exit 2 }
 
-function Get-ButtonName {
-  return $btn.Current.Name
+$btn = Get-ConnectBtn $win
+if (-not $btn) {
+  # A minimized window hides its children from UIA — restore and retry once.
+  if (Restore-AmneziaWindow $win) { $btn = Get-ConnectBtn $win }
 }
+if (-not $btn) { Write-Output "ERROR: connect button not found"; Dump-AmzTree $win; exit 2 }
 
-$name = Get-ButtonName
+$name = $btn.Current.Name
 $connected = ($name -match "Connected")
 
 if ($Mode -eq "status") { Write-Output $name; exit 0 }
@@ -28,16 +27,11 @@ if ($wantOn -eq $connected) {
   exit 0
 }
 
-$patternId = $btn.GetSupportedPatterns() | Where-Object { $_.ProgrammaticName -eq "InvokePatternIdentifiers.Pattern" }
-if (-not $patternId) { Write-Output "ERROR: connect button does not support InvokePattern"; exit 1 }
-$invoke = $btn.GetCurrentPattern($patternId)
-$invoke.Invoke()
+Invoke-AmzEl $btn
 
-$deadline = (Get-Date).AddSeconds(45)
-while ((Get-Date) -lt $deadline) {
-  Start-Sleep -Seconds 2
-  $isConnected = ((Get-ButtonName) -match "Connected")
-  if ($isConnected -eq $wantOn) { Write-Output (Get-ButtonName); exit 0 }
-}
-Write-Output "ERROR: VPN did not reach '$Mode' state within 45s (last button name: '$(Get-ButtonName)')"
+$target = if ($wantOn) { '^Connected$' } else { '^Connect$' }
+$ok = Wait-AmzState $win { $b = Get-ConnectBtn $win; $b -and $b.Current.Name -match $target } 45
+if ($ok) { Write-Output (Get-ConnectBtn $win).Current.Name; exit 0 }
+$last = (Get-ConnectBtn $win).Current.Name
+Write-Output "ERROR: VPN did not reach '$Mode' state within 45s (last button name: '$last')"
 exit 1

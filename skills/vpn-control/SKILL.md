@@ -9,12 +9,13 @@ Controls the running AmneziaVPN desktop app (v5.x, Qt GUI at `C:\Program Files\A
 via Windows UI Automation — fully windowless (no foregrounding, no mouse, no screen capture).
 No CLI mode exists in the app; the service IPC is internal Qt D-Bus.
 
-- `vpn.ps1` / `vpn.sh` — connect/disconnect/status via the connect button's stable
-  AutomationId `AmneziaApplication.mainWindow.tabBarStackView.connectButton`
-  (button name is `Connected` when up, `Connect` when down).
+- `vpn-lib.ps1` — shared UIA helpers (window lookup + minimize-repair, element matching, polling).
+- `vpn.ps1` / `vpn.sh` — connect/disconnect/status via the connect button
+  (id suffix `*ConnectButton*`, name `Connected` when up, `Connect` when down).
 - `vpn-server.ps1` — switch the active server: disconnect (Amnezia refuses server
-  changes while connected) → open the server picker (invoke the server button in the
-  connect bar) → select the country via `SelectionItemPattern` → verify → optional reconnect.
+  changes while connected) → open the server picker (invoke the country button in the
+  connect bar) → **invoke** the country `ListItem` (id suffix `*CountryListItem*`) → verify
+  the bar shows the country → optional reconnect.
 
 ## Usage
 
@@ -43,6 +44,13 @@ Exit codes: `0` = OK (target state reached), `1` = step failed / state not reach
 - The AmneziaVPN GUI app **must be running** (`AmneziaVPN.exe` process). If exit code 2,
   tell the user the app is not running; do not try to start it yourself.
 - Server names must match the app exactly (e.g. `Netherlands`, `Poland`).
+- Element matching is by id SUFFIX + Name, never exact AutomationId: the app's ids carry
+  build-specific QML type numbers (`ConnectButton_QMLTYPE_118`, `CountryListItem_QMLTYPE_165`,
+  …) that change between updates — exact-id matching broke the scripts on the Dec 2026 build.
+- **A minimized main window hides its content from UIA** ("window not found" / connect bar
+  not visible) even though the app runs and the tunnel is up. The scripts now auto-restore
+  the window (Win32 `ShowWindow SW_RESTORE`) and retry once. Don't conclude "app not running"
+  from a failed UIA search alone — check `Get-Process AmneziaVPN` + `route print` for the tun.
 - Verify actual network effect when it matters, e.g.
   `curl -s -m 10 -o /tmp/eg.json https://ipinfo.io/json` and inspect the file.
   (Egress IPs depend on the selected server and its ISP — check live if the exact IP matters.)
@@ -58,3 +66,6 @@ Exit codes: `0` = OK (target state reached), `1` = step failed / state not reach
   navigates to the key panel.
 - Server switching only works when the app is fully disconnected (wait for the button to
   read exactly `Connect`; a mid-`Disconnecting...` transition makes the picker stick open).
+- **Picker commit is `InvokePattern.Invoke()`, NOT `SelectionItemPattern.Select()`** — Select()
+  marks the item but the app never commits it (picker stays open, bar unchanged). Verified
+  on the Dec 2026 build; `vpn-server.ps1` invokes first and only falls back to Select.
